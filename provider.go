@@ -170,6 +170,16 @@ type Provider struct {
 	// before using the API.
 	ClientIP string `json:"client_ip,omitempty"`
 
+	// SLD is an explicit second-level-domain override. When set along
+	// with TLD, the plugin uses these directly instead of calling
+	// namecheap.domains.getTldList (which requires a separate API scope
+	// and is also vulnerable to PSL lag for brand TLDs like ".spot").
+	// Example: for "scribe.spot", set SLD="scribe" and TLD="spot".
+	SLD string `json:"sld,omitempty"`
+
+	// TLD is an explicit top-level-domain override. See SLD.
+	TLD string `json:"tld,omitempty"`
+
 	// These should hardly ever change and are cached on first use.
 	tlds []string
 
@@ -236,6 +246,20 @@ func (p *Provider) getDomain(ctx context.Context, zone string) (namecheap.Domain
 		return domain, nil
 	}
 
+	// Explicit SLD/TLD override: skip the getTldList API call entirely.
+	// Useful when the API key lacks the scope for namecheap.domains.getTldList,
+	// or for brand TLDs (e.g. ".spot") that Namecheap's TLD enumeration omits
+	// or that the underlying PSL hasn't picked up yet.
+	if p.SLD != "" && p.TLD != "" {
+		expected := p.SLD + "." + p.TLD
+		if zone != expected {
+			return namecheap.Domain{}, fmt.Errorf("zone %q does not match configured SLD.TLD override %q", zone, expected)
+		}
+		domain := namecheap.Domain{TLD: p.TLD, SLD: p.SLD}
+		p.domains[zone] = domain
+		return domain, nil
+	}
+
 	tlds, err := p.getTLDs(ctx)
 	if err != nil {
 		return namecheap.Domain{}, err
@@ -247,9 +271,11 @@ func (p *Provider) getDomain(ctx context.Context, zone string) (namecheap.Domain
 	})
 
 	// See if our zone is a substring match of any of the tlds.
+	// Use "."+tld so we require the dot separator and avoid partial-suffix
+	// matches like "pot" matching "scribe.spot" -> SLD="scribe.s" TLD="pot".
 	var domain namecheap.Domain
 	for _, tld := range tlds {
-		if strings.HasSuffix(zone, tld) {
+		if zone == tld || strings.HasSuffix(zone, "."+tld) {
 			domain = namecheap.Domain{
 				TLD: tld,
 				SLD: strings.TrimSuffix(strings.TrimSuffix(zone, tld), "."),
@@ -259,7 +285,7 @@ func (p *Provider) getDomain(ctx context.Context, zone string) (namecheap.Domain
 	}
 
 	if domain.TLD == "" {
-		return namecheap.Domain{}, fmt.Errorf("invalid zone: %s. Zone TLD was not found in list of known TLDs: %s", zone, strings.Join(tlds, ", "))
+		return namecheap.Domain{}, fmt.Errorf("invalid zone: %s. Zone TLD was not found in list of known TLDs: %s. Set explicit `sld` and `tld` provider options to bypass the TLD enumeration.", zone, strings.Join(tlds, ", "))
 	}
 
 	p.domains[zone] = domain
