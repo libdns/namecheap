@@ -168,7 +168,6 @@ func addToValues(host HostRecord, hostNumber int, values *url.Values) {
 	setValueIfPresent("Address", string(host.Address))
 	setValueIfPresent("MXPref", host.MXPref)
 	setValueIfPresent("TTL", strconv.Itoa(int(host.TTL)))
-	setValueIfPresent("EmailType", host.EmailType)
 	setValueIfPresent("Flag", strconv.Itoa(int(host.Flag)))
 	setValueIfPresent("Tag", host.Tag)
 }
@@ -298,6 +297,15 @@ func (c *Client) buildRequest(ctx context.Context, command string, opts requestP
 		addToValues(host, i+1, &q)
 	}
 
+	// EmailType is a global (non-per-host) parameter in the Namecheap API.
+	// Set it when a host carries an email mode such as "MX".
+	for _, host := range opts.Hosts {
+		if host.EmailType != "" && host.EmailType != "0" {
+			q.Set("EmailType", host.EmailType)
+			break
+		}
+	}
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpointURL.String(), strings.NewReader(q.Encode()))
 	if err != nil {
 		return nil, err
@@ -361,11 +369,11 @@ func (c *Client) GetTLDs(ctx context.Context) ([]TLD, error) {
 type apiErrors []apiError
 
 func (e apiErrors) String() string {
-	var errMsg string
+	var errMsg strings.Builder
 	for i, apiError := range e {
-		errMsg += fmt.Sprintf("Error%d: %s\t", i, apiError.Err)
+		errMsg.WriteString(fmt.Sprintf("Error%d: %s\t", i, apiError.Err))
 	}
-	return errMsg
+	return errMsg.String()
 }
 
 // Go XML doesn't support unmarshaling self closing tags e.g. <Errors /> so need to

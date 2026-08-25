@@ -65,6 +65,24 @@ func parseIntoHostRecord(record libdns.Record) namecheap.HostRecord {
 			TTL:        uint16(rr.TTL.Seconds()),
 			Address:    fmt.Sprintf("%d %s %s", rr.Flags, rr.Tag, rr.Value),
 		}
+	case libdns.MX:
+		// libdns.RR.Parse() returns value types, not pointers, so the
+		// *libdns.MX case above does not match.  Without this case, MX
+		// records fall through to the default which puts "10 host" in
+		// Address and leaves MXPref/EmailType empty — the Namecheap API
+		// then rejects or mishandles the record.
+		target := rr.Target
+		if !strings.HasSuffix(target, ".") {
+			target = target + "."
+		}
+		return namecheap.HostRecord{
+			RecordType: namecheap.MX,
+			Name:       rr.Name,
+			TTL:        uint16(rr.TTL.Seconds()),
+			Address:    target,
+			MXPref:     strconv.Itoa(int(rr.Preference)),
+			EmailType:  "MX",
+		}
 	default:
 		commonRR := record.RR()
 		return namecheap.HostRecord{
@@ -389,6 +407,20 @@ func (p *Provider) SetRecords(ctx context.Context, zone string, records []libdns
 	})
 
 	allHosts := append(existingHosts, hostRecords...)
+
+	// URL redirects cannot coexist with A/AAAA records at the same name.
+	nameTypes := make(map[string]map[string]bool)
+	for _, h := range allHosts {
+		if nameTypes[h.Name] == nil {
+			nameTypes[h.Name] = make(map[string]bool)
+		}
+		nameTypes[h.Name][string(h.RecordType)] = true
+	}
+	for name, types := range nameTypes {
+		if (types["URL"] || types["URL301"]) && (types["A"] || types["AAAA"]) {
+			return nil, fmt.Errorf("namecheap %s: conflicting records at %q — URL redirect cannot coexist with A/AAAA record", strings.TrimSuffix(zone, "."), name)
+		}
+	}
 
 	_, err = client.SetHosts(ctx, domain, allHosts)
 	if err != nil {
