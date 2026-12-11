@@ -420,17 +420,26 @@ func (p *Provider) DeleteRecords(ctx context.Context, zone string, records []lib
 		return nil, err
 	}
 
-	hostsToRemove := make(map[namecheap.HostRecordKey]namecheap.HostRecord)
+	hostsToRemove := make([]namecheap.HostRecord, 0, len(records))
 	for _, record := range records {
+		// Judge an empty value by how libdns renders the record, before
+		// parseIntoHostRecord touches it. The parser can turn an empty value
+		// into a non-empty one (an Address with no IP becomes "invalid IP", an
+		// empty CAA becomes "0  ", and an MX target gains a trailing "."), which
+		// would then match nothing.
+		emptyValue := record.RR().Data == ""
 		host := parseIntoHostRecord(record)
-		hostsToRemove[host.DeleteKey()] = host
+		if emptyValue {
+			host.Address = ""
+		}
+		hostsToRemove = append(hostsToRemove, host)
 	}
 
 	var deletedRecords []libdns.Record
 	var updatedHosts []namecheap.HostRecord
 	for _, host := range existingHosts {
 		// Only add back the existing hosts we don't find.
-		if _, found := hostsToRemove[host.DeleteKey()]; !found {
+		if !matchesAny(host, hostsToRemove) {
 			updatedHosts = append(updatedHosts, host)
 		} else {
 			record, err := parseFromHostRecord(host)
@@ -453,6 +462,34 @@ func (p *Provider) DeleteRecords(ctx context.Context, zone string, records []lib
 	}
 
 	return deletedRecords, nil
+}
+
+// matchesAny reports whether host matches any of the hosts to delete.
+//
+// Per the libdns RecordDeleter contract, a zero-valued type, TTL or value in
+// the input acts as a wildcard and matches any value, while the name must
+// always match.
+//
+// The TTL case is the one that matters in practice. A record appended with
+// TTL 0 is stored by Namecheap with its default TTL, so an exact comparison
+// would never find it again and DeleteRecords would silently delete nothing.
+func matchesAny(host namecheap.HostRecord, toDelete []namecheap.HostRecord) bool {
+	for _, d := range toDelete {
+		if d.Name != host.Name {
+			continue
+		}
+		if d.RecordType != "" && d.RecordType != host.RecordType {
+			continue
+		}
+		if d.TTL != 0 && d.TTL != host.TTL {
+			continue
+		}
+		if d.Address != "" && d.Address != host.Address {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 var (

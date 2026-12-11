@@ -480,7 +480,7 @@ func TestAppendRecords(t *testing.T) {
 				},
 				&libdns.Address{
 					Name: "second_host",
-					TTL:  0,
+					TTL:  thirtyMinutes, // Namecheap stores its default TTL when none is sent
 					IP:   netip.IPv4Unspecified(),
 				},
 			},
@@ -509,7 +509,7 @@ func TestAppendRecords(t *testing.T) {
 				},
 				&libdns.Address{
 					Name: "new_host",
-					TTL:  0,
+					TTL:  thirtyMinutes, // Namecheap stores its default TTL when none is sent
 					IP:   netip.IPv4Unspecified(),
 				},
 			},
@@ -683,4 +683,137 @@ func mustParseIP(ipStr string) netip.Addr {
 		panic(err)
 	}
 	return ip
+}
+
+// TestDeleteRecordsZeroTTL covers the DNS-01 flow used by Caddy/certmagic: a
+// TXT record is appended with no TTL, Namecheap stores its default TTL, and
+// the record AppendRecords returned (still TTL 0) is then passed to
+// DeleteRecords. The record must actually be removed.
+func TestDeleteRecordsZeroTTL(t *testing.T) {
+	ts := namecheap.SetupTestServer(t)
+	provider := &Provider{
+		APIKey:      "test-key",
+		User:        "test-user",
+		APIEndpoint: ts.URL,
+		ClientIP:    "127.0.0.1",
+	}
+	zone := "example.com."
+	ctx := context.TODO()
+
+	keep := &libdns.Address{Name: "@", TTL: thirtyMinutes, IP: mustParseIP("1.2.3.4")}
+	if _, err := provider.AppendRecords(ctx, zone, []libdns.Record{keep}); err != nil {
+		t.Fatalf("Unexpected error: %s", err)
+	}
+
+	// certmagic passes a libdns.RR with no TTL.
+	appended, err := provider.AppendRecords(ctx, zone, []libdns.Record{
+		libdns.RR{Name: "_acme-challenge", Type: "TXT", Data: "token"},
+	})
+	if err != nil {
+		t.Fatalf("Unexpected error: %s", err)
+	}
+
+	deleted, err := provider.DeleteRecords(ctx, zone, appended)
+	if err != nil {
+		t.Fatalf("Unexpected error: %s", err)
+	}
+	if len(deleted) != 1 {
+		t.Fatalf("Expected 1 deleted record, got %d: %v", len(deleted), deleted)
+	}
+
+	records, err := provider.GetRecords(ctx, zone)
+	if err != nil {
+		t.Fatalf("Unexpected error: %s", err)
+	}
+	if diff := cmp.Diff([]libdns.Record{keep}, records, cmpopts.EquateComparable(netip.Addr{})); diff != "" {
+		t.Fatalf("Expected records does not match: %s", diff)
+	}
+}
+
+func TestDeleteRecordsWildcards(t *testing.T) {
+	apex := &libdns.Address{Name: "@", TTL: thirtyMinutes, IP: mustParseIP("1.2.3.4")}
+	wwwA := &libdns.Address{Name: "www", TTL: thirtyMinutes, IP: mustParseIP("1.2.3.4")}
+	// Same name and value as wwwA, different type.
+	wwwTXT := &libdns.TXT{Name: "www", TTL: thirtyMinutes, Text: "1.2.3.4"}
+	// A wildcard certificate puts two challenge tokens on the same name.
+	one := &libdns.TXT{Name: "_acme-challenge", TTL: thirtyMinutes, Text: "one"}
+	two := &libdns.TXT{Name: "_acme-challenge", TTL: thirtyMinutes, Text: "two"}
+	mx := &libdns.MX{Name: "@", TTL: thirtyMinutes, Preference: 10, Target: "mail.example.com."}
+	existing := []libdns.Record{apex, wwwA, wwwTXT, one, two, mx}
+
+	testCases := map[string]struct {
+		toDelete        libdns.Record
+		expectedRecords []libdns.Record
+	}{
+		"zero TTL with a value deletes only that value": {
+			toDelete:        libdns.RR{Name: "_acme-challenge", Type: "TXT", Data: "one"},
+			expectedRecords: []libdns.Record{apex, wwwA, wwwTXT, two, mx},
+		},
+		"empty value matches any value": {
+			toDelete:        libdns.RR{Name: "_acme-challenge", Type: "TXT"},
+			expectedRecords: []libdns.Record{apex, wwwA, wwwTXT, mx},
+		},
+		"empty type and value match any record with the name": {
+			toDelete:        libdns.RR{Name: "www"},
+			expectedRecords: []libdns.Record{apex, one, two, mx},
+		},
+		"type must match": {
+			toDelete:        libdns.RR{Name: "www", Type: "TXT", Data: "1.2.3.4"},
+			expectedRecords: []libdns.Record{apex, wwwA, one, two, mx},
+		},
+		"address with no IP deletes by name and type": {
+			toDelete:        &libdns.Address{Name: "www"},
+			expectedRecords: []libdns.Record{apex, wwwTXT, one, two, mx},
+		},
+		"pointer MX with no value deletes by name and type": {
+			toDelete:        &libdns.MX{Name: "@"},
+			expectedRecords: []libdns.Record{apex, wwwA, wwwTXT, one, two},
+		},
+		"empty name never matches": {
+			toDelete:        libdns.RR{},
+			expectedRecords: existing,
+		},
+		"non-zero TTL must still match exactly": {
+			toDelete:        libdns.TXT{Name: "_acme-challenge", TTL: time.Minute, Text: "one"},
+			expectedRecords: existing,
+		},
+		"matching non-zero TTL deletes": {
+			toDelete:        libdns.TXT{Name: "_acme-challenge", TTL: thirtyMinutes, Text: "one"},
+			expectedRecords: []libdns.Record{apex, wwwA, wwwTXT, two, mx},
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			ts := namecheap.SetupTestServer(t)
+			provider := &Provider{
+				APIKey:      "test-key",
+				User:        "test-user",
+				APIEndpoint: ts.URL,
+				ClientIP:    "127.0.0.1",
+			}
+			zone := "example.com."
+			ctx := context.TODO()
+
+			if _, err := provider.AppendRecords(ctx, zone, existing); err != nil {
+				t.Fatalf("Unexpected error: %s", err)
+			}
+
+			deleted, err := provider.DeleteRecords(ctx, zone, []libdns.Record{tc.toDelete})
+			if err != nil {
+				t.Fatalf("Unexpected error: %s", err)
+			}
+			if want := len(existing) - len(tc.expectedRecords); len(deleted) != want {
+				t.Fatalf("Expected %d deleted records, got %d: %v", want, len(deleted), deleted)
+			}
+
+			records, err := provider.GetRecords(ctx, zone)
+			if err != nil {
+				t.Fatalf("Unexpected error: %s", err)
+			}
+			if diff := cmp.Diff(tc.expectedRecords, records, cmpopts.EquateComparable(netip.Addr{})); diff != "" {
+				t.Fatalf("Expected records does not match: %s", diff)
+			}
+		})
+	}
 }
