@@ -57,6 +57,9 @@ const (
 </ApiResponse>`
 )
 
+// defaultTTL is the TTL Namecheap assigns to a host sent without one.
+const defaultTTL = 1800
+
 func mustParseUint(t *testing.T, s string) uint {
 	t.Helper()
 	if s == "" {
@@ -90,6 +93,11 @@ func SetupTestServer(t *testing.T, hosts ...HostRecord) *httptest.Server {
 				if name == "" {
 					break
 				}
+				// Like the real API, store Namecheap's default TTL when none is sent.
+				ttl := uint16(mustParseUint(t, r.Form.Get(fmt.Sprintf("TTL%d", i))))
+				if ttl == 0 {
+					ttl = defaultTTL
+				}
 				record := HostRecord{
 					// The host ids can change from request to request.
 					HostID:     strconv.Itoa(i),
@@ -97,7 +105,7 @@ func SetupTestServer(t *testing.T, hosts ...HostRecord) *httptest.Server {
 					RecordType: RecordType(r.Form.Get(fmt.Sprintf("RecordType%d", i))),
 					Address:    r.Form.Get(fmt.Sprintf("Address%d", i)),
 					MXPref:     r.Form.Get(fmt.Sprintf("MXPref%d", i)),
-					TTL:        uint16(mustParseUint(t, r.Form.Get(fmt.Sprintf("TTL%d", i)))),
+					TTL:        ttl,
 				}
 				hosts = append(hosts, record)
 			}

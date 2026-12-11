@@ -101,10 +101,6 @@ type Domain struct {
 	SLD string
 }
 
-func (h HostRecord) DeleteKey() HostRecordKey {
-	return HostRecordKey{h.Name, h.RecordType, h.TTL, h.Address}
-}
-
 func (h HostRecord) SetKey() HostRecordKey {
 	return HostRecordKey{Name: h.Name, RecordType: h.RecordType}
 }
